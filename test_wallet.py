@@ -28,11 +28,14 @@ class WalletAPITests(unittest.TestCase):
         self.thread.join()
         self.server.server_close()
 
-    def request(self, method, path, body=None):
+    def request(self, method, path, body=None, key=None):
         conn = HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+        headers = {"Content-Type": "application/json"}
+        if key is not None:
+            headers["Idempotency-Key"] = key
         try:
             conn.request(method, path, json.dumps(body) if body is not None else None,
-                         {"Content-Type": "application/json"})
+                         headers)
             response = conn.getresponse()
             return response.status, json.loads(response.read())
         finally:
@@ -47,17 +50,53 @@ class WalletAPITests(unittest.TestCase):
                              (200, {"id": account_id, "balance_paise": amount}))
         return account_id
 
-    def deposit(self, account, amount):
-        return self.request("POST", f"/accounts/{account}/deposits", {"amount_paise": amount})
+    def deposit(self, account, amount, key=None):
+        return self.request("POST", f"/accounts/{account}/deposits", {"amount_paise": amount}, key)
 
     def balance(self, account):
         status, data = self.request("GET", f"/accounts/{account}")
         self.assertEqual(status, 200)
         return data["balance_paise"]
 
-    def transfer(self, sender, recipient, amount):
+    def transfer(self, sender, recipient, amount, key=None):
         return self.request("POST", "/transfers", {"from_account_id": sender,
-                            "to_account_id": recipient, "amount_paise": amount})
+                            "to_account_id": recipient, "amount_paise": amount}, key)
+
+    def test_deposit_replays_original_result_after_restart(self):
+        a = self.create()
+        original = self.deposit(a, 70, "first")
+        self.assertEqual(original, (200, {"id": a, "balance_paise": 70}))
+        self.deposit(a, 30, "second")
+        self.stop_server()
+        self.start_server()
+        self.assertEqual(self.deposit(a, 70, "first"), original)
+        self.assertEqual(self.balance(a), 100)
+
+    def test_key_conflict_and_invalid_key(self):
+        a, b = self.create(), self.create()
+        self.deposit(a, 10, "same")
+        conflict = (409, {"error": "idempotency_key_conflict"})
+        self.assertEqual(self.deposit(a, 20, "same"), conflict)
+        self.assertEqual(self.deposit(b, 10, "same"), conflict)
+        self.assertEqual(self.transfer(a, b, 10, "same"), conflict)
+        self.assertEqual(self.deposit(a, 10, "")[0], 400)
+        self.assertEqual((self.balance(a), self.balance(b)), (10, 0))
+
+    def test_concurrent_retries_after_refused_transfer(self):
+        a, b = self.create(), self.create()
+        self.assertEqual(self.transfer(a, b, 100, "payment")[0], 409)
+        self.deposit(a, 100)
+        ready = threading.Barrier(4)
+
+        def retry():
+            ready.wait(timeout=5)
+            return self.transfer(a, b, 100, "payment")
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = [pool.submit(retry) for _ in range(4)]
+            expected = (200, {"from_account_id": a, "to_account_id": b, "amount_paise": 100})
+            self.assertEqual([task.result() for task in futures], [expected] * 4)
+        self.assertEqual((self.balance(a), self.balance(b)), (0, 100))
 
     def test_successful_transfer(self):
         a, b = self.create(100), self.create(5)

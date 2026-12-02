@@ -20,6 +20,14 @@ class Handler(BaseHTTPRequestHandler):
             pass
         raise WalletError(400, "invalid_json")
 
+    def idempotency_key(self):
+        values = self.headers.get_all("Idempotency-Key")
+        if values is None:
+            return None
+        if len(values) != 1 or not re.fullmatch(r"[!-~]{1,128}", values[0]):
+            raise WalletError(400, "invalid_idempotency_key")
+        return values[0]
+
     def dispatch(self):
         path = urlsplit(self.path).path
         wallet = self.server.wallet
@@ -29,10 +37,10 @@ class Handler(BaseHTTPRequestHandler):
                 return 201, wallet.create()
             match = re.fullmatch(r"/accounts/([^/]+)/deposits", path)
             if match:
-                return 200, wallet.deposit(match[1], body.get("amount_paise"))
+                return 200, wallet.deposit(match[1], body.get("amount_paise"), self.idempotency_key())
             if path == "/transfers":
                 return 200, wallet.transfer(body.get("from_account_id"), body.get("to_account_id"),
-                                            body.get("amount_paise"))
+                                            body.get("amount_paise"), self.idempotency_key())
         elif self.command == "GET":
             match = re.fullmatch(r"/accounts/([^/]+)", path)
             if match:
