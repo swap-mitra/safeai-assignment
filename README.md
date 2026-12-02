@@ -11,6 +11,24 @@ Run `python server.py` with Python 3.11 or later. The service listens on `http:/
 
 Amounts are positive integer paise. Refusals return a JSON error code, for example `{"error":"insufficient_funds"}` with HTTP 409.
 
+## Try a transfer
+
+With the server running, paste this into a second PowerShell window. It creates two accounts, deposits 100 paise, sends 80 and reads both balances.
+
+```powershell
+$api = 'http://127.0.0.1:8000'
+$sender = Invoke-RestMethod -Method Post -Uri "$api/accounts"
+$recipient = Invoke-RestMethod -Method Post -Uri "$api/accounts"
+Invoke-RestMethod -Method Post -Uri "$api/accounts/$($sender.id)/deposits" -ContentType 'application/json' -Body '{"amount_paise":100}'
+$transfer = @{ from_account_id = $sender.id; to_account_id = $recipient.id; amount_paise = 80 } | ConvertTo-Json
+$headers = @{ 'Idempotency-Key' = [guid]::NewGuid().ToString() }
+Invoke-RestMethod -Method Post -Uri "$api/transfers" -ContentType 'application/json' -Headers $headers -Body $transfer
+Invoke-RestMethod -Uri "$api/accounts/$($sender.id)"
+Invoke-RestMethod -Uri "$api/accounts/$($recipient.id)"
+```
+
+The final balances should be 20 and 80 paise. Repeat the transfer command with the same headers to replay its result. The balances should still be 20 and 80.
+
 ## Retrying deposits and transfers
 
 Send one optional `Idempotency-Key` header, for example `Idempotency-Key: payment-42`. Use a fresh key for each intended movement and reuse it on retries. Keys are case-sensitive and accept 1–128 visible ASCII characters without spaces. A matching retry returns the original success response, including the balance at the time of a deposit. The key and response persist in SQLite alongside the balance change.
